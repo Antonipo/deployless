@@ -15,7 +15,10 @@ import shutil
 import textwrap
 from pathlib import Path
 
-import tomllib
+try:
+    import tomllib
+except ImportError:  # Python < 3.11
+    import tomli as tomllib  # type: ignore[no-redef]
 
 
 def _has_flask_cors(project_root: Path, feature_dir: Path | None) -> bool:
