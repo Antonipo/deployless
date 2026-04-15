@@ -555,6 +555,32 @@ class TestGenerateFeatureStubs:
         assert "__getattr__" in stub
         assert "_Blueprint" in stub
 
+    def test_stub_init_contains_getattr(self, tmp_path):
+        """__init__.py must also have __getattr__ so 'from app.features.X import bp' works."""
+        pkg_app_dir = self._make_pkg_app_dir(tmp_path)
+        other_features = [
+            {"name": "auth", "dir": tmp_path / "auth", "routes_file": tmp_path / "auth" / "routes.py"},
+        ]
+        _generate_feature_stubs(pkg_app_dir, "todo", other_features)
+        init_stub = (pkg_app_dir / "features" / "auth" / "__init__.py").read_text()
+        assert "__getattr__" in init_stub
+        assert "_Blueprint" in init_stub
+
+    def test_stub_init_returns_blueprint_on_import(self, tmp_path):
+        """'from app.features.tenant import tenant_bp' must succeed via __init__.py stub."""
+        import importlib.util
+        pkg_app_dir = self._make_pkg_app_dir(tmp_path)
+        other_features = [
+            {"name": "tenant", "dir": tmp_path / "tenant", "routes_file": tmp_path / "tenant" / "routes.py"},
+        ]
+        _generate_feature_stubs(pkg_app_dir, "auth", other_features)
+        init_file = pkg_app_dir / "features" / "tenant" / "__init__.py"
+        spec = importlib.util.spec_from_file_location("app.features.tenant", init_file)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        result = mod.tenant_bp
+        assert result.__class__.__name__ == "Blueprint"
+
     def test_stub_returns_blueprint_on_import(self, tmp_path):
         import importlib.util
         pkg_app_dir = self._make_pkg_app_dir(tmp_path)

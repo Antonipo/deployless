@@ -15,7 +15,10 @@ import shutil
 import textwrap
 from pathlib import Path
 
-import tomllib
+try:
+    import tomllib
+except ImportError:  # Python < 3.11
+    import tomli as tomllib  # type: ignore[no-redef]
 
 
 def _has_flask_cors(project_root: Path, feature_dir: Path | None) -> bool:
@@ -220,7 +223,7 @@ def _generate_feature_stubs(
             continue
         stub_dir = features_dir / feat["name"]
         stub_dir.mkdir(parents=True, exist_ok=True)
-        (stub_dir / "__init__.py").write_text("")
+        (stub_dir / "__init__.py").write_text(_FEATURE_ROUTES_STUB)
 
         routes_file = feat.get("routes_file")
         if routes_file:
