@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.1.4] - 2026-04-15
+
+### Fixed
+- Feature stub `__init__.py` now includes `__getattr__` so `from app.features.X import bp` imports succeed when `create_app()` runs in a Lambda that only owns one feature. Previously the empty `__init__.py` caused an `ImportError`, which triggered the manual bootstrap path and skipped `register_error_handlers`, returning a generic HTML 500 instead of the app's custom error responses.
+
 ## [0.1.3] - 2026-03-28
 
 ### Fixed

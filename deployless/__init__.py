@@ -19,7 +19,7 @@ from deployless.providers.aws.resources.s3 import S3
 from deployless.providers.aws.resources.sqs import SQS
 from deployless.providers.aws.resources.ssm import SSMParam, SSMParameter
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 __all__ = [
     "configure",
