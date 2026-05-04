@@ -36,10 +36,15 @@ def _encode_binary_media_type(mime: str) -> str:
     return mime.replace("/", "~1")
 
 
-def _resolve_auth_override(auth_value) -> dict | None:
-    """Convert auth value to a SAM Event Auth override. None = no override."""
+def _resolve_auth_override(auth_value, api_key_required: bool = False) -> dict | None:
+    """Convert auth value to a SAM Event Auth override. None = no override.
+
+    When *api_key_required* is True and no explicit per-feature auth is set,
+    returns ``{"ApiKeyRequired": True}`` so the key check lives on individual
+    events rather than the global API Auth block (which would break CORS preflight).
+    """
     if auth_value is _UNSET:
-        return None
+        return {"ApiKeyRequired": True} if api_key_required else None
     if auth_value is None:
         return {"Authorizer": "NONE"}
     if auth_value == "api_key":
@@ -104,11 +109,15 @@ def generate_template(state: dict, config: dict) -> dict:
     # API Key + Usage Plan
     api_key_resources = _build_api_key_resources(stage, api_cfg)
     resources.update(api_key_resources)
-    if "ApiKey" in api_key_resources:
-        outputs["ApiKeyId"] = {
-            "Description": "API Key ID (retrieve value: aws apigateway get-api-key --api-key <id> --include-value)",
-            "Value": {"Ref": "ApiKey"},
-        }
+    _hint = "retrieve value: aws apigateway get-api-key --api-key <id> --include-value"
+    for res_id, res in api_key_resources.items():
+        if isinstance(res, dict) and res.get("Type") == "AWS::ApiGateway::ApiKey":
+            suffix = res_id[len("ApiKey"):]  # "" for legacy "ApiKey", "ClientA" for "ApiKeyClientA"
+            output_key = f"ApiKeyId{suffix}" if suffix else "ApiKeyId"
+            outputs[output_key] = {
+                "Description": f"API Key ID ({_hint})",
+                "Value": {"Ref": res_id},
+            }
 
     # Track emitted CFN resource IDs to avoid duplicates
     emitted_resource_ids: set[str] = set()
@@ -253,6 +262,16 @@ def _build_globals(g: dict, global_env: dict, stage: str) -> dict:
 # API Gateway
 # ---------------------------------------------------------------------------
 
+def _has_api_keys(api_cfg: dict) -> bool:
+    """Return True if any enabled API key is configured."""
+    raw = api_cfg.get("api_keys")
+    if not raw:
+        return False
+    if isinstance(raw, list):
+        return any(k.get("enabled", True) for k in raw if isinstance(k, dict))
+    return bool(raw)
+
+
 def _build_api(stage: str, api_cfg: dict, tags: dict | None = None) -> dict:
     """
     Build the ``AWS::Serverless::Api`` resource definition.
@@ -280,9 +299,7 @@ def _build_api(stage: str, api_cfg: dict, tags: dict | None = None) -> dict:
 
     auth = api_cfg.get("auth")
     if auth:
-        props["Auth"] = _build_api_auth(auth, api_cfg.get("api_keys"))
-    elif api_cfg.get("api_keys"):
-        props["Auth"] = {"ApiKeyRequired": True}
+        props["Auth"] = _build_api_auth(auth)
 
     binary_media_types = api_cfg.get("binary_media_types", [])
     if binary_media_types:
@@ -302,12 +319,13 @@ def _build_api(stage: str, api_cfg: dict, tags: dict | None = None) -> dict:
     return {"Type": "AWS::Serverless::Api", "Properties": props}
 
 
-def _build_api_auth(auth: dict, api_keys: Any = None) -> dict:
+def _build_api_auth(auth: dict) -> dict:
     """
     Build the SAM ``Auth`` block for the API Gateway.
 
     Supports Cognito, Lambda, and IAM authoriser types as specified in *auth*.
-    Adds ``ApiKeyRequired: True`` when *api_keys* is configured.
+    ``ApiKeyRequired`` is intentionally NOT set here — it must live on individual
+    events so SAM-generated OPTIONS methods (CORS preflight) are never key-gated.
     """
     auth_type = auth.get("type", "").lower()
     auth_block = {}
@@ -335,9 +353,6 @@ def _build_api_auth(auth: dict, api_keys: Any = None) -> dict:
 
     elif auth_type == "iam":
         auth_block["DefaultAuthorizer"] = "AWS_IAM"
-
-    if api_keys:
-        auth_block["ApiKeyRequired"] = True
 
     return auth_block
 
@@ -380,22 +395,113 @@ def _build_acm_certificate(domain_name: str, hosted_zone_id: str) -> dict:
     }
 
 
+def _build_usage_plan_resource(plan_cfg: dict, stage: str, stage_ref: str) -> dict:
+    """Build a single ``AWS::ApiGateway::UsagePlan`` resource dict."""
+    plan_props: dict[str, Any] = {
+        "ApiStages": [{"ApiId": {"Ref": "Api"}, "Stage": stage}],
+        "Throttle": {
+            "RateLimit": plan_cfg["rate"],
+            "BurstLimit": plan_cfg["burst"],
+        },
+    }
+    if plan_cfg.get("quota"):
+        plan_props["Quota"] = {
+            "Limit": plan_cfg["quota"],
+            "Period": plan_cfg["period"],
+        }
+    # DependsOn ensures the stage is CREATE_COMPLETE before UsagePlan tries to
+    # associate ApiStages — without it ApiGateway returns "API Stage not found".
+    return {"Type": "AWS::ApiGateway::UsagePlan", "DependsOn": stage_ref, "Properties": plan_props}
+
+
 def _build_api_key_resources(stage: str, api_cfg: dict) -> dict:
     """
-    Build ``AWS::ApiGateway::ApiKey``, ``UsagePlan``, and ``UsagePlanKey`` resources.
+    Build ``AWS::ApiGateway::ApiKey``, ``AWS::ApiGateway::UsagePlan``, and
+    ``AWS::ApiGateway::UsagePlanKey`` resources.
 
-    Returns an empty dict when neither ``api_keys`` nor ``usage_plan`` is configured.
+    Supports two forms:
+
+    **Legacy form** (backward compatible) — ``api_keys`` is ``True`` or a key-ID string,
+    optionally paired with a ``usage_plan`` dict:
+      - Produces ``ApiKey``, ``UsagePlan``, ``UsagePlanKey`` (unchanged resource names).
+
+    **List form** (new) — ``api_keys`` is a list of dicts with ``name``, ``existing``,
+    ``enabled``, and ``plan`` fields, paired with a ``usage_plans`` dict of named plans:
+      - Produces ``ApiKey{Name}``, ``UsagePlan{Name}``, ``UsagePlanKey{Name}`` resources.
+
+    Returns an empty dict when no api_keys or plans are configured.
     """
-    api_keys = api_cfg.get("api_keys")
-    usage_plan = api_cfg.get("usage_plan")
+    import logging
+    _log = logging.getLogger("deployless.sam")
 
-    if not api_keys and not usage_plan:
+    raw_keys = api_cfg.get("api_keys")
+    raw_plan = api_cfg.get("usage_plan")    # legacy singular
+    raw_plans = api_cfg.get("usage_plans")  # new plural
+
+    if not raw_keys and not raw_plan and not raw_plans:
         return {}
 
-    resources = {}
-    stage_ref = f"Api{stage.capitalize()}Stage"
+    resources: dict[str, Any] = {}
+    # SAM generates the stage logical ID as {ApiId}{stage}Stage (no capitalization).
+    stage_ref = f"Api{stage}Stage"
 
-    if api_keys is True:
+    # ── List form ──────────────────────────────────────────────────────────────
+    if isinstance(raw_keys, list):
+        # Build named usage plans
+        if isinstance(raw_plans, dict):
+            for plan_name, plan_cfg in raw_plans.items():
+                plan_res_id = f"UsagePlan{_to_pascal(plan_name)}"
+                resources[plan_res_id] = _build_usage_plan_resource(plan_cfg, stage, stage_ref)
+
+        # Build each key
+        for key in raw_keys:
+            if not isinstance(key, dict):
+                continue
+            name = key.get("name")
+            existing = key.get("existing")
+            enabled = key.get("enabled", True)
+            plan_ref = key.get("plan")
+
+            pascal = _to_pascal(name) if name else None
+
+            # ApiKey resource (only for auto-generated keys, not existing)
+            if not existing:
+                res_id = f"ApiKey{pascal}" if pascal else "ApiKey"
+                key_props: dict[str, Any] = {"Enabled": enabled}
+                if name:
+                    key_props["Description"] = name
+                resources[res_id] = {
+                    "Type": "AWS::ApiGateway::ApiKey",
+                    "Properties": key_props,
+                }
+                key_ref: Any = {"Ref": res_id}
+            else:
+                key_ref = existing
+                res_id = None
+
+            # UsagePlanKey binding — only for enabled keys with a plan
+            if plan_ref and enabled:
+                plan_res_id = f"UsagePlan{_to_pascal(plan_ref)}"
+                upk_pascal = pascal or _to_pascal(plan_ref)
+                resources[f"UsagePlanKey{upk_pascal}"] = {
+                    "Type": "AWS::ApiGateway::UsagePlanKey",
+                    "Properties": {
+                        "KeyId": key_ref,
+                        "KeyType": "API_KEY",
+                        "UsagePlanId": {"Ref": plan_res_id},
+                    },
+                }
+            elif not plan_ref and enabled:
+                _log.warning(
+                    "api_keys[%s]: no plan assigned — key will exist in AWS but "
+                    "won't be accepted unless associated with a usage plan.",
+                    name or existing or "unnamed",
+                )
+
+        return resources
+
+    # ── Legacy form (api_keys: true | "key-id") ───────────────────────────────
+    if raw_keys is True:
         resources["ApiKey"] = {
             "Type": "AWS::ApiGateway::ApiKey",
             "DependsOn": stage_ref,
@@ -405,26 +511,9 @@ def _build_api_key_resources(stage: str, api_cfg: dict) -> dict:
             },
         }
 
-    if usage_plan:
-        plan_props = {
-            "ApiStages": [{"ApiId": {"Ref": "Api"}, "Stage": stage}],
-            "Throttle": {
-                "RateLimit": usage_plan["rate"],
-                "BurstLimit": usage_plan["burst"],
-            },
-        }
-        if usage_plan.get("quota"):
-            plan_props["Quota"] = {
-                "Limit": usage_plan["quota"],
-                "Period": usage_plan["period"],
-            }
-        resources["UsagePlan"] = {
-            "Type": "AWS::ApiGateway::UsagePlan",
-            "DependsOn": stage_ref,
-            "Properties": plan_props,
-        }
-
-        key_id = {"Ref": "ApiKey"} if api_keys is True else api_keys
+    if raw_plan:
+        resources["UsagePlan"] = _build_usage_plan_resource(raw_plan, stage, stage_ref)
+        key_id = {"Ref": "ApiKey"} if raw_keys is True else raw_keys
         if key_id:
             resources["UsagePlanKey"] = {
                 "Type": "AWS::ApiGateway::UsagePlanKey",
@@ -492,6 +581,7 @@ def _build_feature_function(
 
     # Feature-level auth override
     feature_auth = cfg.get("auth", _UNSET)
+    api_key_required = _has_api_keys(api_cfg)
 
     # Build API events (exclude split routes)
     events = {}
@@ -505,7 +595,7 @@ def _build_feature_function(
                 "Path": r["sam_path"],
                 "Method": method.lower(),
             }
-            auth_override = _resolve_auth_override(feature_auth)
+            auth_override = _resolve_auth_override(feature_auth, api_key_required)
             if auth_override:
                 event_props["Auth"] = auth_override
             events[event_name] = {"Type": "Api", "Properties": event_props}
@@ -588,6 +678,7 @@ def _build_split_route_function(split: dict, globals_cfg: dict, api_cfg: dict, t
     cfg = split.get("split_config", {}) or {}
     func_name = _to_pascal(split["endpoint"]) + "Function"
     route_auth = cfg.get("auth", _UNSET)
+    api_key_required = _has_api_keys(api_cfg)
 
     events = {}
     for method in split["methods"]:
@@ -597,7 +688,7 @@ def _build_split_route_function(split: dict, globals_cfg: dict, api_cfg: dict, t
             "Path": split["sam_path"],
             "Method": method.lower(),
         }
-        auth_override = _resolve_auth_override(route_auth)
+        auth_override = _resolve_auth_override(route_auth, api_key_required)
         if auth_override:
             event_props["Auth"] = auth_override
         events[event_name] = {"Type": "Api", "Properties": event_props}

@@ -100,6 +100,80 @@ class TestConfigValidation:
         with pytest.raises(ValidationError, match="E18"):
             validate(_base_state(features={"a": _feature()}), config)
 
+    # ── usage_plans (plural) ─────────────────────────────────────────────────
+
+    def test_usage_plans_without_api_keys_raises_e34(self):
+        config = _base_config()
+        config["api"]["usage_plans"] = {"default": {"rate": 1000, "burst": 2000}}
+        with pytest.raises(ValidationError, match="E34"):
+            validate(_base_state(features={"a": _feature()}), config)
+
+    def test_usage_plans_plan_missing_rate_burst_raises_e35(self):
+        config = _base_config()
+        config["api"]["api_keys"] = [{"name": "client"}]
+        config["api"]["usage_plans"] = {"default": {"quota": 1000}}
+        with pytest.raises(ValidationError, match="E35"):
+            validate(_base_state(features={"a": _feature()}), config)
+
+    def test_usage_plans_quota_without_period_raises_e35(self):
+        config = _base_config()
+        config["api"]["api_keys"] = [{"name": "client"}]
+        config["api"]["usage_plans"] = {"default": {"rate": 100, "burst": 200, "quota": 5000}}
+        with pytest.raises(ValidationError, match="E35"):
+            validate(_base_state(features={"a": _feature()}), config)
+
+    def test_usage_plans_invalid_period_raises_e35(self):
+        config = _base_config()
+        config["api"]["api_keys"] = [{"name": "client"}]
+        config["api"]["usage_plans"] = {"default": {"rate": 100, "burst": 200, "quota": 5000, "period": "YEARLY"}}
+        with pytest.raises(ValidationError, match="E35"):
+            validate(_base_state(features={"a": _feature()}), config)
+
+    def test_usage_plans_valid_config_passes(self):
+        config = _base_config()
+        config["api"]["api_keys"] = [{"name": "client-a", "plan": "default"}]
+        config["api"]["usage_plans"] = {
+            "default": {"rate": 1000, "burst": 2000},
+            "premium": {"rate": 10000, "burst": 20000, "quota": 1000000, "period": "MONTH"},
+        }
+        validate(_base_state(features={"a": _feature()}), config)  # no exception
+
+    # ── api_keys list form ───────────────────────────────────────────────────
+
+    def test_api_keys_list_item_without_name_or_existing_raises_e36(self):
+        config = _base_config()
+        config["api"]["api_keys"] = [{"enabled": True}]
+        with pytest.raises(ValidationError, match="E36"):
+            validate(_base_state(features={"a": _feature()}), config)
+
+    def test_api_keys_list_item_not_a_dict_raises_e36(self):
+        config = _base_config()
+        config["api"]["api_keys"] = ["just-a-string-in-list"]
+        with pytest.raises(ValidationError, match="E36"):
+            validate(_base_state(features={"a": _feature()}), config)
+
+    def test_api_keys_list_plan_not_in_usage_plans_raises_e37(self):
+        config = _base_config()
+        config["api"]["api_keys"] = [{"name": "client", "plan": "nonexistent"}]
+        config["api"]["usage_plans"] = {"default": {"rate": 100, "burst": 200}}
+        with pytest.raises(ValidationError, match="E37"):
+            validate(_base_state(features={"a": _feature()}), config)
+
+    def test_api_keys_list_existing_field_is_valid(self):
+        config = _base_config()
+        config["api"]["api_keys"] = [{"existing": "abc123keyid", "plan": "default"}]
+        config["api"]["usage_plans"] = {"default": {"rate": 100, "burst": 200}}
+        validate(_base_state(features={"a": _feature()}), config)  # no exception
+
+    def test_api_keys_list_enabled_false_is_valid(self):
+        config = _base_config()
+        config["api"]["api_keys"] = [
+            {"name": "active", "plan": "default"},
+            {"name": "disabled", "enabled": False},
+        ]
+        config["api"]["usage_plans"] = {"default": {"rate": 100, "burst": 200}}
+        validate(_base_state(features={"a": _feature()}), config)  # no exception
+
 
 class TestFeatureValidation:
     def test_memory_out_of_range(self):

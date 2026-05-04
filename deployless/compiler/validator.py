@@ -128,7 +128,7 @@ def _validate_config(config: dict) -> list[str]:
         if auth_type == "lambda" and not auth.get("function_arn"):
             errors.append("[E13] api.auth (lambda): function_arn is required.")
 
-    # Usage Plan
+    # Usage Plan (legacy singular)
     usage_plan = api.get("usage_plan")
     if usage_plan:
         if not usage_plan.get("rate") or not usage_plan.get("burst"):
@@ -140,6 +140,45 @@ def _validate_config(config: dict) -> list[str]:
                 f"[E16] api.usage_plan.period '{usage_plan['period']}' is invalid. "
                 f"Must be one of: {', '.join(VALID_USAGE_PERIODS)}"
             )
+
+    # Usage Plans (new plural form)
+    usage_plans = api.get("usage_plans")
+    if usage_plans:
+        if not api.get("api_keys"):
+            errors.append("[E34] api.usage_plans requires api.api_keys to be configured.")
+        elif isinstance(usage_plans, dict):
+            for plan_name, plan_cfg in usage_plans.items():
+                if not isinstance(plan_cfg, dict) or not plan_cfg.get("rate") or not plan_cfg.get("burst"):
+                    errors.append(
+                        f"[E35] api.usage_plans.{plan_name}: both 'rate' and 'burst' are required."
+                    )
+                else:
+                    if plan_cfg.get("quota") and not plan_cfg.get("period"):
+                        errors.append(
+                            f"[E35] api.usage_plans.{plan_name}: 'period' is required when 'quota' is set."
+                        )
+                    if plan_cfg.get("period") and plan_cfg["period"] not in VALID_USAGE_PERIODS:
+                        errors.append(
+                            f"[E35] api.usage_plans.{plan_name}.period '{plan_cfg['period']}' is invalid. "
+                            f"Must be one of: {', '.join(VALID_USAGE_PERIODS)}"
+                        )
+
+    # API Keys list form
+    api_keys = api.get("api_keys")
+    if isinstance(api_keys, list):
+        plan_names = set(usage_plans.keys()) if isinstance(usage_plans, dict) else set()
+        for i, key in enumerate(api_keys):
+            if not isinstance(key, dict):
+                errors.append(f"[E36] api.api_keys[{i}]: each key must be a dict with 'name' or 'existing'.")
+                continue
+            if not key.get("name") and not key.get("existing"):
+                errors.append(f"[E36] api.api_keys[{i}]: must have either 'name' or 'existing' field.")
+            plan_ref = key.get("plan")
+            if plan_ref and plan_ref not in plan_names:
+                errors.append(
+                    f"[E37] api.api_keys[{i}]: plan '{plan_ref}' not found in api.usage_plans. "
+                    f"Available: {', '.join(sorted(plan_names)) if plan_names else '(none defined)'}"
+                )
 
     # Domain
     domain = api.get("domain")

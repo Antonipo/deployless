@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.1.5] - 2026-05-02
+
+### Added
+- **Multiple API keys support** — `api_keys` now accepts a list of key dicts, each with `name`, `existing`, `plan`, and `enabled` fields. Generates separate `ApiKey{Name}`, `UsagePlan{Name}`, and `UsagePlanKey{Name}` CloudFormation resources. Each generated key gets its own Output entry (`ApiKeyId{Name}`).
+- **Named usage plans** — new `usage_plans` dict allows defining multiple throttle/quota tiers (e.g. `premium`, `free`) and referencing them per key via `plan:`.
+- **Key lifecycle management** — `enabled: false` disables a key (API Gateway returns 403) without removing it from CloudFormation. Remove the entry entirely to delete it permanently on the next deploy.
+- **E34** — `api.usage_plans` defined without `api.api_keys`.
+- **E35** — a plan in `api.usage_plans` is missing `rate`/`burst`, or has an invalid `quota`/`period`.
+- **E36** — an entry in `api.api_keys` list is missing both `name` and `existing`.
+- **E37** — an entry in `api.api_keys` list references a `plan` not defined in `api.usage_plans`.
+
+### Fixed
+- Removed deprecated `StageKeys` property from `AWS::ApiGateway::ApiKey` resources in the list form. Key-to-stage association is handled exclusively via `UsagePlan` + `UsagePlanKey`. Legacy form (`api_keys: true/string`) is unchanged.
+- `api.usage_plan` without `api.api_keys` no longer silently creates an orphaned `UsagePlan` with no key attached (caught by E34).
+- **`DependsOn` used wrong SAM stage logical ID** — the generated stage reference was `ApiDevStage` (using `capitalize()`) but SAM generates `ApidevStage` (lowercase stage name). The incorrect ID caused `Template format error: Unresolved resource dependencies [ApiDevStage]` on fresh deployments with the list form. `ApiKey` resources in the list form also had a spurious `DependsOn` removed (they have no direct stage reference; the `UsagePlanKey` chain handles ordering).
+- **UsagePlan race condition on fresh deploys** — `AWS::ApiGateway::UsagePlan` now correctly declares `DependsOn: ApidevStage` (the SAM-generated stage logical ID). Without this, CloudFormation could start creating the `UsagePlan` while the stage was still `CREATE_IN_PROGRESS`, resulting in `API Stage not found: {id}:dev`.
+- **API keys broke CORS preflight** — `ApiKeyRequired: true` was being set on the global `Auth` block of `AWS::Serverless::Api`, which caused SAM to apply the restriction to the auto-generated `OPTIONS` methods for CORS. Browsers cannot send `x-api-key` in preflight requests, so all cross-origin requests failed with a CORS error before reaching Lambda. The fix moves `ApiKeyRequired: true` to individual endpoint events, so `OPTIONS` preflight requests are never key-gated. No change required in `deployless.yaml`.
+
+### Changed
+- Backward compatible: `api_keys: true`, `api_keys: "key-id"`, and `usage_plan:` continue to work exactly as before with identical CloudFormation resource names (`ApiKey`, `UsagePlan`, `UsagePlanKey`).
+
 ## [0.1.4] - 2026-04-15
 
 ### Fixed

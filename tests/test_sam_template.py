@@ -342,6 +342,228 @@ class TestApiGateway:
         assert "Domain" not in template["Resources"]["Api"]["Properties"]
         assert "ApiCertificate" not in template["Resources"]
 
+    # ── Backward compat ───────────────────────────────────────────────────────
+
+    def test_api_key_legacy_true_preserves_resource_name(self):
+        """api_keys: true must keep 'ApiKey' resource name (no renaming to ApiKeyDefault)."""
+        config = _base_config()
+        config["api"]["api_keys"] = True
+        config["api"]["usage_plan"] = {"rate": 1000, "burst": 2000}
+        state = _base_state(features={
+            "a": {"config": {}, "resources": {}, "routes": [{"sam_path": "/x", "methods": ["GET"]}]}
+        })
+        template = generate_template(state, config)
+        assert "ApiKey" in template["Resources"]
+        assert "UsagePlan" in template["Resources"]
+        assert "UsagePlanKey" in template["Resources"]
+        assert "ApiKeyId" in template["Outputs"]
+
+    def test_api_key_legacy_existing_string(self):
+        """api_keys: 'key-id' (string) links existing key to UsagePlan without creating ApiKey resource."""
+        config = _base_config()
+        config["api"]["api_keys"] = "existing-key-id-123"
+        config["api"]["usage_plan"] = {"rate": 500, "burst": 1000}
+        state = _base_state(features={
+            "a": {"config": {}, "resources": {}, "routes": [{"sam_path": "/x", "methods": ["GET"]}]}
+        })
+        template = generate_template(state, config)
+        assert "ApiKey" not in template["Resources"]
+        assert "UsagePlan" in template["Resources"]
+        assert "UsagePlanKey" in template["Resources"]
+        assert template["Resources"]["UsagePlanKey"]["Properties"]["KeyId"] == "existing-key-id-123"
+
+    # ── List form — múltiples keys ────────────────────────────────────────────
+
+    def test_api_keys_list_multiple_keys_generated(self):
+        """api_keys list generates separate ApiKey{Name} resources."""
+        config = _base_config()
+        config["api"]["api_keys"] = [
+            {"name": "client-a"},
+            {"name": "client-b"},
+        ]
+        state = _base_state(features={
+            "a": {"config": {}, "resources": {}, "routes": [{"sam_path": "/x", "methods": ["GET"]}]}
+        })
+        template = generate_template(state, config)
+        assert "ApiKeyClientA" in template["Resources"]
+        assert "ApiKeyClientB" in template["Resources"]
+        assert template["Resources"]["ApiKeyClientA"]["Type"] == "AWS::ApiGateway::ApiKey"
+        assert template["Resources"]["ApiKeyClientA"]["Properties"]["Enabled"] is True
+        assert template["Resources"]["ApiKeyClientA"]["Properties"]["Description"] == "client-a"
+
+    def test_api_keys_list_outputs_per_key(self):
+        """Each generated key gets its own output entry."""
+        config = _base_config()
+        config["api"]["api_keys"] = [
+            {"name": "client-a"},
+            {"name": "client-b"},
+        ]
+        state = _base_state(features={
+            "a": {"config": {}, "resources": {}, "routes": [{"sam_path": "/x", "methods": ["GET"]}]}
+        })
+        template = generate_template(state, config)
+        assert "ApiKeyIdClientA" in template["Outputs"]
+        assert "ApiKeyIdClientB" in template["Outputs"]
+        assert template["Outputs"]["ApiKeyIdClientA"]["Value"] == {"Ref": "ApiKeyClientA"}
+
+    def test_api_keys_list_usage_plans_generated(self):
+        """usage_plans dict generates UsagePlan{Name} resources."""
+        config = _base_config()
+        config["api"]["api_keys"] = [{"name": "client-a", "plan": "premium"}]
+        config["api"]["usage_plans"] = {
+            "premium": {"rate": 10000, "burst": 20000},
+            "free": {"rate": 100, "burst": 200},
+        }
+        state = _base_state(features={
+            "a": {"config": {}, "resources": {}, "routes": [{"sam_path": "/x", "methods": ["GET"]}]}
+        })
+        template = generate_template(state, config)
+        assert "UsagePlanPremium" in template["Resources"]
+        assert "UsagePlanFree" in template["Resources"]
+        assert template["Resources"]["UsagePlanPremium"]["Properties"]["Throttle"]["RateLimit"] == 10000
+        assert template["Resources"]["UsagePlanFree"]["Properties"]["Throttle"]["RateLimit"] == 100
+
+    def test_api_keys_list_usage_plan_key_links_key_to_plan(self):
+        """UsagePlanKey{Name} is generated linking the key to its plan."""
+        config = _base_config()
+        config["api"]["api_keys"] = [{"name": "client-a", "plan": "default"}]
+        config["api"]["usage_plans"] = {"default": {"rate": 1000, "burst": 2000}}
+        state = _base_state(features={
+            "a": {"config": {}, "resources": {}, "routes": [{"sam_path": "/x", "methods": ["GET"]}]}
+        })
+        template = generate_template(state, config)
+        assert "UsagePlanKeyClientA" in template["Resources"]
+        upk = template["Resources"]["UsagePlanKeyClientA"]
+        assert upk["Properties"]["KeyId"] == {"Ref": "ApiKeyClientA"}
+        assert upk["Properties"]["UsagePlanId"] == {"Ref": "UsagePlanDefault"}
+
+    def test_api_keys_list_disabled_key_no_usage_plan_key(self):
+        """enabled: false generates ApiKey with Enabled=false but no UsagePlanKey."""
+        config = _base_config()
+        config["api"]["api_keys"] = [
+            {"name": "active-client", "plan": "default", "enabled": True},
+            {"name": "old-client", "plan": "default", "enabled": False},
+        ]
+        config["api"]["usage_plans"] = {"default": {"rate": 1000, "burst": 2000}}
+        state = _base_state(features={
+            "a": {"config": {}, "resources": {}, "routes": [{"sam_path": "/x", "methods": ["GET"]}]}
+        })
+        template = generate_template(state, config)
+        assert template["Resources"]["ApiKeyOldClient"]["Properties"]["Enabled"] is False
+        assert "UsagePlanKeyOldClient" not in template["Resources"]
+        assert "UsagePlanKeyActiveClient" in template["Resources"]
+
+    def test_api_keys_list_existing_key_no_apikey_resource(self):
+        """existing: 'key-id' references existing key — no ApiKey resource generated."""
+        config = _base_config()
+        config["api"]["api_keys"] = [
+            {"name": "legacy", "existing": "abc123keyid", "plan": "default"},
+        ]
+        config["api"]["usage_plans"] = {"default": {"rate": 1000, "burst": 2000}}
+        state = _base_state(features={
+            "a": {"config": {}, "resources": {}, "routes": [{"sam_path": "/x", "methods": ["GET"]}]}
+        })
+        template = generate_template(state, config)
+        assert "ApiKeyLegacy" not in template["Resources"]
+        assert "ApiKeyIdLegacy" not in template["Outputs"]
+        upk = template["Resources"]["UsagePlanKeyLegacy"]
+        assert upk["Properties"]["KeyId"] == "abc123keyid"
+
+    def test_api_keys_list_no_stage_keys_in_resources(self):
+        """List form must not use deprecated StageKeys property."""
+        config = _base_config()
+        config["api"]["api_keys"] = [{"name": "client-a"}]
+        state = _base_state(features={
+            "a": {"config": {}, "resources": {}, "routes": [{"sam_path": "/x", "methods": ["GET"]}]}
+        })
+        template = generate_template(state, config)
+        for res in template["Resources"].values():
+            if isinstance(res, dict) and res.get("Type") == "AWS::ApiGateway::ApiKey":
+                assert "StageKeys" not in res.get("Properties", {})
+
+    def test_api_keys_list_api_key_no_depends_on(self):
+        """List form ApiKey must not have DependsOn — it has no direct stage reference."""
+        config = _base_config()
+        config["api"]["api_keys"] = [{"name": "client-a", "plan": "default"}]
+        config["api"]["usage_plans"] = {"default": {"rate": 1000, "burst": 200}}
+        state = _base_state(features={
+            "a": {"config": {}, "resources": {}, "routes": [{"sam_path": "/x", "methods": ["GET"]}]}
+        })
+        template = generate_template(state, config)
+        for res in template["Resources"].values():
+            if isinstance(res, dict) and res.get("Type") == "AWS::ApiGateway::ApiKey":
+                assert "DependsOn" not in res
+
+    def test_api_keys_usage_plan_depends_on_correct_stage_ref(self):
+        """UsagePlan must DependsOn the SAM-generated stage logical ID (Api{stage}Stage).
+        This prevents the race condition where ApiStages fails with 'API Stage not found'."""
+        config = _base_config()
+        config["api"]["api_keys"] = [{"name": "client-a", "plan": "default"}]
+        config["api"]["usage_plans"] = {"default": {"rate": 1000, "burst": 200}}
+        state = _base_state(features={
+            "a": {"config": {}, "resources": {}, "routes": [{"sam_path": "/x", "methods": ["GET"]}]}
+        })
+        template = generate_template(state, config)
+        plan = template["Resources"]["UsagePlanDefault"]
+        assert plan.get("DependsOn") == "ApidevStage"
+
+    def test_api_keys_legacy_depends_on_correct_stage_ref(self):
+        """Legacy ApiKey and UsagePlan must DependsOn the correct SAM stage logical ID."""
+        config = _base_config()
+        config["api"]["api_keys"] = True
+        config["api"]["usage_plan"] = {"rate": 1000, "burst": 200}
+        state = _base_state(features={
+            "a": {"config": {}, "resources": {}, "routes": [{"sam_path": "/x", "methods": ["GET"]}]}
+        })
+        template = generate_template(state, config)
+        assert template["Resources"]["ApiKey"].get("DependsOn") == "ApidevStage"
+        assert template["Resources"]["UsagePlan"].get("DependsOn") == "ApidevStage"
+
+    def test_api_keys_list_api_key_required_on_events_not_global(self):
+        """ApiKeyRequired must be on individual events, NOT on the global API Auth block.
+        Global ApiKeyRequired breaks CORS preflight (OPTIONS) since browsers can't
+        send x-api-key in preflight requests."""
+        config = _base_config()
+        config["api"]["api_keys"] = [
+            {"name": "active", "enabled": True},
+            {"name": "disabled", "enabled": False},
+        ]
+        state = _base_state(features={
+            "a": {"config": {}, "resources": {}, "routes": [{"sam_path": "/x", "methods": ["GET"]}]}
+        })
+        template = generate_template(state, config)
+        # No ApiKeyRequired at the API level
+        api_auth = template["Resources"]["Api"]["Properties"].get("Auth", {})
+        assert "ApiKeyRequired" not in api_auth
+        # ApiKeyRequired present on each real endpoint event
+        func = template["Resources"]["AFunction"]
+        for event in func["Properties"]["Events"].values():
+            assert event["Properties"].get("Auth") == {"ApiKeyRequired": True}
+
+    def test_api_keys_list_all_disabled_no_api_key_required(self):
+        """If all keys are disabled, ApiKeyRequired is NOT set on the API."""
+        config = _base_config()
+        config["api"]["api_keys"] = [{"name": "old", "enabled": False}]
+        state = _base_state(features={
+            "a": {"config": {}, "resources": {}, "routes": [{"sam_path": "/x", "methods": ["GET"]}]}
+        })
+        template = generate_template(state, config)
+        assert "Auth" not in template["Resources"]["Api"]["Properties"]
+
+    def test_usage_plan_quota_in_list_form(self):
+        """usage_plans entries support quota + period."""
+        config = _base_config()
+        config["api"]["api_keys"] = [{"name": "client", "plan": "monthly"}]
+        config["api"]["usage_plans"] = {
+            "monthly": {"rate": 1000, "burst": 2000, "quota": 50000, "period": "MONTH"}
+        }
+        state = _base_state(features={
+            "a": {"config": {}, "resources": {}, "routes": [{"sam_path": "/x", "methods": ["GET"]}]}
+        })
+        template = generate_template(state, config)
+        plan = template["Resources"]["UsagePlanMonthly"]["Properties"]
+        assert plan["Quota"] == {"Limit": 50000, "Period": "MONTH"}
+
 
 class TestAlarms:
     def test_alarms_generated(self):
