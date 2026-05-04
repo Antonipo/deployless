@@ -197,15 +197,40 @@ api:
     name: CognitoAuthorizer    # Optional
     scopes: []                 # Optional
 
-  # API Keys
+  # API Keys — simple form (single key)
   api_keys: true               # true = generate a new key | "key-id" = use existing
 
-  # Rate limiting (requires api_keys)
+  # API Keys — list form (multiple keys, see "API Keys and Rate Limiting" section)
+  api_keys:
+    - name: client-a           # auto-generated key
+      plan: premium            # references a usage_plans entry
+    - name: client-b
+      plan: free
+    - name: legacy-client
+      existing: "abc123keyid"  # reference to an existing key in AWS
+      plan: free
+    - name: old-client
+      enabled: false           # disabled (403), still tracked in CloudFormation
+
+  # Rate limiting — simple form (single plan, paired with api_keys: true/"key-id")
   usage_plan:
     rate: 10000                # Requests/second
     burst: 2000                # Maximum peak
     quota: 1000000             # Optional — total requests
     period: DAY                # DAY | WEEK | MONTH (required if quota is set)
+
+  # Rate limiting — named plans form (paired with api_keys list)
+  usage_plans:
+    premium:
+      rate: 10000
+      burst: 20000
+      quota: 1000000
+      period: MONTH
+    free:
+      rate: 100
+      burst: 200
+      quota: 10000
+      period: MONTH
 
   # Custom domain (see "Custom Domain" section below for details)
   domain:
@@ -391,30 +416,117 @@ api.auth in deployless.yaml   ← Global
 
 ---
 
-## API Keys and Rate Limiting - Soon
+## API Keys and Rate Limiting
+
+API keys are validated by **API Gateway before Lambda is invoked** — requests with a missing or invalid key return `403 Forbidden` immediately and the Lambda is never called (no cold start, no invocation cost).
+
+The key is sent by clients in the `x-api-key` header.
+
+> **CORS compatibility:** The `ApiKeyRequired` restriction is applied per-endpoint, so SAM-generated `OPTIONS` preflight requests are never key-gated. Browsers can send preflight requests without an API key and receive the correct CORS headers — no special configuration is needed.
+
+### Simple form (single key)
 
 ```yaml
 api:
   api_keys: true        # Generates a new API key
   usage_plan:
-    rate: 10000         # 10k requests/second
-    burst: 2000         # Peak of 2k simultaneous
-    quota: 1000000      # Maximum 1M requests per day
-    period: DAY
+    rate: 10000         # Requests/second (throttle)
+    burst: 2000         # Peak simultaneous requests
+    quota: 1000000      # Optional — total requests per period
+    period: DAY         # DAY | WEEK | MONTH (required if quota is set)
 ```
 
-The generated API Key ID appears in the stack Outputs:
-
-```bash
-# View the key value (not shown in Outputs for security)
-aws apigateway get-api-key --api-key <ApiKeyId> --include-value
-```
-
-To use an existing key instead of creating a new one:
+To reference an existing key instead of generating a new one:
 
 ```yaml
 api:
   api_keys: "abc123existingkeyid"
+  usage_plan:
+    rate: 10000
+    burst: 2000
+```
+
+The API Key ID appears in the CloudFormation stack Outputs:
+
+```bash
+# Retrieve the actual key value (not shown in Outputs for security)
+aws apigateway get-api-key --api-key <ApiKeyId> --include-value
+```
+
+### Multiple keys with named plans (list form)
+
+Use the list form when you need multiple API keys — for example, a key per client or per tier.
+
+```yaml
+api:
+  usage_plans:
+    premium:
+      rate: 10000
+      burst: 20000
+      quota: 1000000
+      period: MONTH
+    free:
+      rate: 100
+      burst: 200
+      quota: 10000
+      period: MONTH
+
+  api_keys:
+    - name: client-empresa    # generates a new key, linked to premium plan
+      plan: premium
+    - name: client-startup
+      plan: free
+    - name: internal-tools    # no plan — key exists but has no throttling
+    - name: legacy-client
+      existing: "abc123keyid" # references an existing key in AWS
+      plan: free
+    - name: old-client
+      enabled: false          # disabled: returns 403, stays in CloudFormation
+      plan: free
+```
+
+Each generated key gets its own Output entry:
+
+```bash
+aws apigateway get-api-key --api-key <ApiKeyIdClientEmpresa> --include-value
+aws apigateway get-api-key --api-key <ApiKeyIdClientStartup> --include-value
+```
+
+**Key fields:**
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `name` | string | Logical name — used for CFN resource names and Outputs. Required unless `existing` is set. |
+| `existing` | string | ID of an existing API key in AWS. No `ApiKey` CFN resource is created. |
+| `plan` | string | References a key in `usage_plans`. If omitted, the key has no throttling. |
+| `enabled` | bool | Default `true`. Set to `false` to disable the key (403) without deleting it from CFN. |
+
+### Key lifecycle
+
+| Action | How |
+|--------|-----|
+| Create new key | Add entry with `name:` to the list |
+| Disable key (revoke access, keep in CFN) | Set `enabled: false` |
+| Rotate key | Add new entry + keep old with `enabled: false` during transition, then remove old entry |
+| Delete key permanently | Remove the entry — CloudFormation deletes the AWS resource on next deploy |
+| Use pre-existing key | Set `existing: "key-id"` instead of `name:` |
+
+### Auth override per feature or route
+
+You can require (or skip) an API key at the feature or route level regardless of the global config:
+
+```python
+# app/features/internal/routes.py
+import deployless as dpl
+
+# All routes in this feature require an API key
+dpl.configure(auth="api_key")
+
+# Or mark a single route as public even if the global default requires a key
+@dpl.route(auth=None)
+@bp.route("/health", methods=["GET"])
+def health():
+    return {"status": "ok"}
 ```
 
 ---
@@ -548,6 +660,10 @@ Update your frontend API base URL accordingly. If you use the wrong URL (e.g. `/
 | E31 | `init_app` entry is not a string or is not in `module.function` format |
 | E32 | Unresolved environment variable in `deployless.yaml` — referenced `${VAR}` is not defined and has no default |
 | E33 | Duplicate route: same HTTP method + path defined in two different features |
+| E34 | `api.usage_plans` defined without `api.api_keys` |
+| E35 | A plan in `api.usage_plans` is missing `rate`/`burst`, or has an invalid `period` |
+| E36 | An entry in `api.api_keys` list is missing both `name` and `existing` |
+| E37 | An entry in `api.api_keys` list references a `plan` not defined in `api.usage_plans` |
 | W01 | Replacement-causing change detected — a resource property that is immutable after creation was modified. Applies to: DynamoDB (key schema, table name), S3 (bucket name), SQS (queue name, FIFO flag), KMS (key usage, key spec), SSM (parameter name, type). CloudFormation cannot replace custom-named resources in-place; the build is halted before deploy. |
 
 ---
